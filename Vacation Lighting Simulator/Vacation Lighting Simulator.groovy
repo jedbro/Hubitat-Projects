@@ -1,6 +1,10 @@
 /**
  *  Vacation Lighting Simulator (Child)
 
+ *  V0.4.1 - December 2026
+ *    - Fix: lights could stop turning off if the off-tick job was lost while its flag stayed set
+ *      (added heartbeat to restart it; per-device error handling so one failing device can't stop the loop)
+ *
  *  V0.4.0 - March 2026
  *    - Configuration checklist on main page (shows ✅/❌/⚠️ for each setting)
  *    - Dynamic arming summary in Setup page (explains effective arming condition)
@@ -67,7 +71,8 @@
 import groovy.transform.Field
 import java.text.SimpleDateFormat
 
-@Field static final String APP_VERSION = "v0.4.0 • Mar 2026"
+@Field static final String APP_VERSION = "v0.4.1 • Dec 2026"
+@Field static final Long OFFTICK_STALE_MS = 180000L
 
 definition(
     name: "Vacation Lighting Simulator",
@@ -1422,8 +1427,18 @@ private scheduleLightOff(dev) {
  * Make sure the offTick loop is running if there are lights in the queue.
  */
 private ensureOffTickScheduled() {
-    if (!(state.offTickScheduled ?: false)) {
+    // offTickScheduled is only a flag; the real job can be lost (e.g. exception in offTick).
+    // Use a heartbeat so a stuck flag can't permanently stop lights from turning off.
+    long lastTick = (state.lastOffTickAtMs ?: 0L) as Long
+    boolean flagged = (state.offTickScheduled ?: false)
+    boolean stale = (now() - lastTick) > OFFTICK_STALE_MS
+
+    if (!flagged || stale) {
+        if (flagged && stale) {
+            log.warn "offTick heartbeat stale; restarting OFF scheduler"
+        }
         state.offTickScheduled = true
+        state.lastOffTickAtMs = now()   // avoid re-triggering stale check before first tick
         logTrace "ensureOffTickScheduled(): scheduling offTick in 60 seconds"
         runIn(60, "offTick", [overwrite: true])
     }
@@ -1433,6 +1448,8 @@ private ensureOffTickScheduled() {
  * Periodic tick: check which lights should be turned off now.
  */
 def offTick() {
+    state.lastOffTickAtMs = now()
+
     def schedule = state.lightSchedule ?: [:]
     if (!schedule || schedule.isEmpty()) {
         state.offTickScheduled = false
@@ -1440,49 +1457,60 @@ def offTick() {
         return
     }
 
-    long nowMs = now()
+    try {
+        long nowMs = now()
 
-    def toTurnOff = []
-    schedule.each { devId, offAt ->
-        if ((offAt as Long) <= nowMs) {
-            toTurnOff << devId
-        }
-    }
-
-    if (!toTurnOff.isEmpty()) {
-        logTrace "offTick(): ${toTurnOff.size()} light(s) reached their off time"
-    }
-
-    // Build map for O(1) lookup
-    def switchMap = switches?.collectEntries { [(it.id as String): it] } ?: [:]
-
-    toTurnOff.each { devId ->
-        def dev = switchMap[devId]
-        if (dev) {
-            dev.off()
-            state.lightsOff = (state.lightsOff ?: 0) + 1
-
-            // Track this device as having been turned off
-            def offList = (state.summaryOffNames ?: []) as List
-            def dn = dev.displayName ?: dev.name
-            if (!offList.contains(dn)) {
-                offList << dn
+        def toTurnOff = []
+        schedule.each { devId, offAt ->
+            if ((offAt as Long) <= nowMs) {
+                toTurnOff << devId
             }
-            state.summaryOffNames = offList
-
-            logTrace "offTick: turned OFF '${dn}' (duration expired)"
         }
-        schedule.remove(devId)
-    }
 
-    state.lightSchedule = schedule
+        if (!toTurnOff.isEmpty()) {
+            logTrace "offTick(): ${toTurnOff.size()} light(s) reached their off time"
+        }
 
-    if (!schedule.isEmpty()) {
-        logTrace "offTick(): ${schedule.size()} light(s) still queued for future off; next check in 60 seconds"
-        runIn(60, "offTick", [overwrite: true])
-    } else {
-        logTrace "offTick(): all queued lights processed; not scheduling another offTick"
-        state.offTickScheduled = false
+        // Build map for O(1) lookup
+        def switchMap = switches?.collectEntries { [(it.id as String): it] } ?: [:]
+
+        toTurnOff.each { devId ->
+            def dev = switchMap[devId]
+            if (dev) {
+                try {
+                    dev.off()
+                } catch (Exception e) {
+                    // Leave it queued so it is retried next tick; don't let one device break the loop
+                    log.warn "offTick: failed to turn off '${dev.displayName ?: dev.name}': ${e.message} (will retry)"
+                    return
+                }
+                state.lightsOff = (state.lightsOff ?: 0) + 1
+
+                // Track this device as having been turned off
+                def offList = (state.summaryOffNames ?: []) as List
+                def dn = dev.displayName ?: dev.name
+                if (!offList.contains(dn)) {
+                    offList << dn
+                }
+                state.summaryOffNames = offList
+
+                logTrace "offTick: turned OFF '${dn}' (duration expired)"
+            }
+            schedule.remove(devId)
+        }
+    } catch (Exception e) {
+        log.error "offTick: unexpected error: ${e.message}"
+    } finally {
+        // Always reschedule if anything remains, even after an error
+        state.lightSchedule = schedule
+
+        if (!schedule.isEmpty()) {
+            logTrace "offTick(): ${schedule.size()} light(s) still queued for future off; next check in 60 seconds"
+            runIn(60, "offTick", [overwrite: true])
+        } else {
+            logTrace "offTick(): all queued lights processed; not scheduling another offTick"
+            state.offTickScheduled = false
+        }
     }
 }
 
