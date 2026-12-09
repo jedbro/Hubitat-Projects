@@ -220,6 +220,10 @@ Try:
 
 # 🔄 Changelog
 
+## **v0.4.1 — December 2026**
+✔ Fix: lights could stop turning off if the background off-timer job was lost while its "scheduled" flag stayed set. The app now detects a stalled off-timer and restarts it automatically (logged as a warning).
+✔ Fix: a single device that errors when turned off no longer stops other lights from turning off; it is retried on the next check.
+
 ## **v0.4.0 — March 2026**
 ✔ Configuration checklist on the main page — ✅/❌/⚠️ status for each required setting at a glance.
 ✔ Dynamic arming summary in Setup — one-sentence explanation of the effective arming condition, updated live as you configure modes and vacation switch.
